@@ -1,0 +1,335 @@
+#!/bin/bash
+
+# ================================================================================
+#
+#   git-bump-version
+#
+#   A script for bumping the version number in a project's git tag.
+#
+#   MIT License
+#
+#   Copyright (c) 2025 krokoreit (krokoreit@gmail.com)
+#
+#   Permission is hereby granted, free of charge, to any person obtaining a copy
+#   of this software and associated documentation files (the "Software"), to deal
+#   in the Software without restriction, including without limitation the rights
+#   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the Software is
+#   furnished to do so, subject to the following conditions:
+#
+#   The above copyright notice and this permission notice shall be included in all
+#   copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+#   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+#   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+#   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+#   SOFTWARE.
+#
+# ================================================================================
+
+# for piping 'git remote'
+set -euo pipefail
+
+# some initial version if none was there 
+startVER='v0.1.0'
+
+
+AUTO_Y="false"
+RELEASE_MESSAGE="false"
+MODE=""
+userVER=""
+
+
+show_how_to_use() {
+    local CMD="git bump-version"
+    echo ""
+    echo "Usage: $CMD [-show] [-major | -minor | -patch] [-Y] [-r]"
+    echo "whereby"
+    echo "  $CMD -show            displays the version found with 'git tag'"
+    echo "  $CMD -patch           bumps patch part of version (1.0.3 → 1.0.4)"
+    echo "  $CMD -minor           bumps minor part of version (1.0.3 → 1.1.0)"
+    echo "  $CMD -major           bumps major part of version (1.0.3 → 2.0.0)"
+    echo "  $CMD                  no option defaults to bumping patch part of version"
+    echo "  $CMD -v <version>     manually set version, overrides the above options"
+    echo "  $CMD ... -Y           auto reply 'Yes' to all questions"
+    echo "  $CMD ... -r           the tag is created with a message of 'release of v1.1.0' instead of 'bump version to v1.1.0'"
+    echo ""
+    exit 1
+}
+
+
+sanitize_version() {
+    input="$1"
+    # 1) Normalize separators early
+    input="$(printf "%s" "$input" | sed 's/[_-]/./g')"
+    # 2) Remove everything before first digit
+    clean="$(printf "%s" "$input" | sed 's/^[^0-9]*//')"
+    # 3) Remove everything after digit/dot block
+    clean="$(printf "%s" "$clean" | sed 's/[^0-9.].*$//')"
+    # If nothing left → default
+    [ -z "$clean" ] && echo "v0.0.0" && return 0
+    # 4) Collapse repeated dots
+    clean="$(printf "%s" "$clean" | sed 's/\.\.+*/./g')"
+    # 5) Trim leading/trailing dots
+    clean="${clean#.}"
+    clean="${clean%.}"
+    # Extract numeric components robustly
+    nums=($(printf "%s" "$clean" | grep -o '[0-9]\+'))
+    count=${#nums[@]}
+    if [ "$count" -eq 0 ]; then
+        major=0; minor=0; patch=0
+    elif [ "$count" -eq 1 ]; then
+        major=$((nums[0] + 0))
+        minor=0
+        patch=0
+    elif [ "$count" -eq 2 ]; then
+        major=$((nums[0] + 0))
+        minor=$((nums[1] + 0))
+        patch=0
+    else
+        major=$((nums[0] + 0))
+        minor=$((nums[1] + 0))
+        patch=$((nums[2] + 0))
+    fi
+    echo "v${major}.${minor}.${patch}"
+}
+
+
+
+# -------------------------------------------------------------------------------
+
+
+# check command line args, prioritize patch over minor over major in case someone provides multiple
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -Y)
+            AUTO_Y="true"
+            shift
+            ;;
+
+        -r)
+            RELEASE_MESSAGE="true"
+            shift
+            ;;
+
+        -major)
+            # only set if no higher mode is set
+            if [[ -z "$MODE" ]]; then
+                MODE="major"
+            fi
+            shift
+            ;;
+
+        -minor)
+            # override only if current mode is lower priority
+            if [[ "$MODE" == "" || "$MODE" == "major" ]]; then
+                MODE="minor"
+            fi
+            shift
+            ;;
+
+        -patch)
+            # always override (highest priority)
+            MODE="patch"
+            shift
+            ;;
+
+        -v)
+            # First ensure that a next parameter exists (prevents $2 unbound)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: -v requires a value (nothing given after -a)."
+                show_how_to_use
+                exit 1
+            fi
+            # Now ensure the next parameter is not another option
+            if [[ "$2" == -* ]]; then
+                echo "Error: -v requires a value (found another option '$2' instead)."
+                show_how_to_use
+                exit 1
+            fi
+            userVER="$2"
+            MODE="-v $userVER"
+            shift 2
+            ;;
+
+        -show)
+            # always override (highest priority)
+            MODE="show"
+            shift
+            ;;
+
+        -h|--help)
+            show_how_to_use
+            exit 0
+            ;;
+
+        *)
+            echo "Unknown argument: $1"
+            show_how_to_use
+            exit 1
+            ;;
+    esac
+done
+
+# use default mode, if none given
+if [[ -z "$MODE" ]]; then
+    MODE="patch"
+fi
+echo "Selected mode is '$MODE'."
+
+
+# obtain VER from git tag - ends with fatal error if not in a repository
+VER=$(git tag --sort=-version:refname --list "v[0-9]*" | head -n 1)
+if [ -z "$VER" ]; then 
+    if [ "$MODE" == 'show' ]; then
+        echo "No git tag could be retieved."
+        exit 0
+    fi
+    gitVER='v0.0.0'
+else
+    if [ "$MODE" == 'show' ]; then
+        echo "The current git tag is '$VER'."
+        exit 0
+    fi
+    gitVER=$VER
+fi
+
+
+# select git or user version (if given)
+if [ -z "$userVER" ]; then 
+    # bump git VER depending on mode if we found one
+    if [ "$gitVER" != 'v0.0.0' ]; then
+        if [ "$MODE" == 'patch' ]; then
+            awkVER='{OFS="."; $3+=1; print $0}'
+        elif [ "$MODE" == 'minor' ]; then
+            awkVER='{OFS="."; $2+=1; $3=0; print $0}'
+        elif [ "$MODE" == 'major' ]; then
+            # delete 'v'
+            VER="${VER:1}"
+            awkVER='{OFS="."; $1+=1; $2=0; $3=0; print "v"$0}'
+        fi
+        # double check the result
+        if [ -z "$awkVER" ]; then
+            echo "Failed to create new version number from git tag! Verify and run again with -v <version> to specify new version manually."
+            exit 1; 
+        else
+            VER=$(echo $VER | awk -F. "$awkVER")
+        fi
+    else
+        VER=$startVER
+    fi
+else
+    VER=$userVER
+fi
+
+#sanitize and set to minimum
+newVER="$(sanitize_version "$VER")"
+if [[ "$newVER" == "v0.0.0" ]]; then
+    newVER=$startVER
+fi
+
+# user confirmation on bump
+answer="Y"
+if [[ ! "$AUTO_Y" == "true" ]]; then
+    read -r -p "Do you want to bump the version from '$gitVER' to '$newVER'? [y] " answer < /dev/tty
+    answer="${answer:-y}"
+fi
+if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+    echo "Exiting script ..."
+    exit 0
+fi
+
+# # #  Checks for git status  # # #
+
+# Check: if no commits ever, add one
+CHECK=`git rev-list -n 1 --all`
+if [ -z "$CHECK" ]; then
+    answer="Y"
+    if [[ ! "$AUTO_Y" == "true" ]]; then
+        read -r -p "You have no commits yet. Do you want to add an initial commit? [y] " answer < /dev/tty
+        answer="${answer:-y}"
+    fi
+    if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+        echo "Exiting script ..."
+        exit 0
+    fi
+    # try to commit, but may fail and warn you if there is nothing to commit
+    git add -A .
+    git commit -am "bump-version commit"
+fi
+
+# Check: case of uncommitted changes
+CHECK=`git status --porcelain`
+if [ -n "$CHECK" ]; then
+    echo "You have uncommitted changes. Please run git commit first before bumping version."
+    exit 1
+fi
+
+# Check: HEAD is detached - not on checked out branch
+BRANCH="$(git branch --show-current)"
+if [ -z "$BRANCH" ]; then
+    echo "!! Currently HEAD is detached (checked out to a tag or commit). Please verify and get back to branch ('git switch -' or 'git switch <branchname>')."
+    exit 1
+fi
+echo "Current branch: '$BRANCH'"
+
+# Check: local is behind remotes
+NUMBER_OF_REMOTES=0
+git fetch --all --quiet
+while IFS= read -r remote; do
+    REMOTE_BRANCH="$remote/$BRANCH"
+    # Only check if remote branch exists
+    if git rev-parse "$REMOTE_BRANCH" >/dev/null 2>&1; then
+        NUMBER_OF_REMOTES=$((NUMBER_OF_REMOTES + 1))
+        BEHIND=$(git rev-list --count HEAD.."$REMOTE_BRANCH")
+        if [ "$BEHIND" -gt 0 ]; then
+            echo "Error: Local branch '$BRANCH' is behind $REMOTE_BRANCH by $BEHIND commit(s)."
+            echo "Please run 'git pull' first and resolve any conflicts."
+            exit 1
+        fi
+    fi
+done < <(git remote)
+
+if [ "$NUMBER_OF_REMOTES" -gt 0 ]; then
+    echo "Local branch '$BRANCH' is up-to-date with all tracked $NUMBER_OF_REMOTES remote(s)."
+else
+    echo "No remotes detected for branch '$BRANCH'."
+fi
+
+# release or bump version message
+if [[ "$RELEASE_MESSAGE" == "true" ]]; then
+    TAG_MESSAGE="release of $newVER"
+else
+    TAG_MESSAGE="bump version to $newVER"     
+fi
+
+echo "TAG = '$newVER' and TAG_MESSAGE = '$TAG_MESSAGE'"
+
+# local 
+git tag -a -m "$TAG_MESSAGE" "$newVER"
+
+
+# remote, if we have
+if [ "$NUMBER_OF_REMOTES" -gt 0 ]; then
+    echo "Pushing tags to selected remotes..."
+    # Iterate safely through all remotes
+    while IFS= read -r remote; do
+        answer="Y"
+        if [[ ! "$AUTO_Y" == "true" ]]; then
+            read -r -p "Do you want to push tags to remote '$remote'? [y] " answer < /dev/tty
+            answer="${answer:-y}"
+        fi
+        if [[ "$answer" =~ ^[Yy]$ ]]; then
+            echo "→ Pushing tags to '$remote'..."
+            git push "$remote" --tags
+        else
+            echo "→ Skipped remote '$remote'"
+        fi
+
+    done < <(git remote)
+fi
+
+echo "Done."
